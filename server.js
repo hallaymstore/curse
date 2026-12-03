@@ -1071,7 +1071,7 @@ app.post('/api/courses/purchase/:categoryId', telegramAuth, upload.single('scree
     await purchase.save();
     if (gateway.status === 'paid') await syncCoursePayment(purchase);
     await notifyAdmin(`🎓 <b>Yangi HallaymPay kurs buyurtmasi</b>\n#${purchase.requestNo}\n📚 ${category.title}\n💰 ${formatMoney(purchase.amount)}\n⏳ Gateway tasdig‘i kutilmoqda.`).catch(() => null);
-    return res.status(201).json({ success: true, purchase: publicPurchase({ ...purchase.toObject(), categoryId: category }), message: 'HallaymPay sahifasida to‘lovni yakunlang.' });
+    return res.status(201).json({ success: true, purchase: publicPurchase({ ...purchase.toObject(), categoryId: category }), message: gateway.status === 'review' || gateway.status === 'creating' ? 'To‘lov holati tekshiruvda. Qayta pul o‘tkazmang.' : 'HallaymPay sahifasida to‘lovni yakunlang.' });
   }
   await notifyAdmin(`🎓 <b>Yangi kurs to‘lovi</b>\n#${purchase.requestNo}\n📚 ${category.title}\n👤 ${purchase.userFullName} · ${purchase.phone}\n💳 ${paymentProviderTitle(purchase.paymentProvider)}\n💰 ${formatMoney(purchase.amount)}\n⏳ Admin tasdig‘i kutilmoqda.`, purchase.paymentScreenshotUrl);
   res.status(201).json({ success: true, purchase: publicPurchase({ ...purchase.toObject(), categoryId: category }), message: 'To‘lov so‘rovi yuborildi. Admin tasdiqlagach kurs ochiladi.' });
