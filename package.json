@@ -6,7 +6,8 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "check": "node --check server.js"
+    "check": "node --check server.js && node --check hallaym-pay.js",
+    "test": "node --test test/hallaym-pay.test.js"
   },
   "engines": {
     "node": ">=18"
