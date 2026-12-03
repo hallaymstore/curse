@@ -13,6 +13,7 @@ const helmet = require('helmet');
 const cors = require('cors');
 const rateLimit = require('express-rate-limit');
 const { v2: cloudinary } = require('cloudinary');
+const hallaymPay = require('./hallaym-pay');
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
@@ -417,6 +418,10 @@ const coursePurchaseSchema = new mongoose.Schema({
   phone: { type: String, required: true },
   amount: { type: Number, required: true, min: 0 },
   paymentProvider: { type: String, default: '' },
+  hallaymPaymentId: { type: String, index: true },
+  hallaymOrderId: { type: String, index: true },
+  hallaymCheckoutUrl: String,
+  hallaymAmount: Number,
   paymentScreenshotUrl: { type: String, default: '' },
   paymentScreenshotPublicId: { type: String, default: '' },
   paymentStatus: { type: String, enum: ['PENDING', 'APPROVED', 'REJECTED'], default: 'PENDING', index: true },
@@ -917,6 +922,8 @@ function publicPurchase(p) {
     amount: p.amount,
     paymentProvider: p.paymentProvider,
     paymentScreenshotUrl: p.paymentScreenshotUrl,
+    checkoutUrl: p.paymentProvider === 'HALLAYMPAY' ? hallaymPay.checkoutUrl(p.hallaymCheckoutUrl) : '',
+    gatewayAmount: p.hallaymAmount || null,
     paymentStatus: p.paymentStatus,
     adminNote: p.adminNote,
     approvedAt: p.approvedAt,
@@ -936,7 +943,7 @@ app.get('/api/courses/bootstrap', telegramAuth, asyncHandler(async (req, res) =>
   const accessMap = await courseAccessForUser(req.tgUser.id, categories);
   const customer = await getOrCreateCustomer(req.tgUser, {});
   const purchases = await CoursePurchase.find({ userTelegramId: String(req.tgUser.id) }).populate('categoryId').sort({ createdAt: -1 }).limit(50);
-  res.json({ success: true, settings, customer, categories: categories.map((c) => publicCourseCategory(c, accessMap.get(String(c._id)), countMap.get(String(c._id)) || 0)), purchases: purchases.map(publicPurchase) });
+  res.json({ success: true, settings, customer, hallaymPayEnabled: hallaymPay.enabled(), categories: categories.map((c) => publicCourseCategory(c, accessMap.get(String(c._id)), countMap.get(String(c._id)) || 0)), purchases: purchases.map(publicPurchase) });
 }));
 
 app.get('/api/courses/categories/:id/lessons', telegramAuth, asyncHandler(async (req, res) => {
@@ -961,6 +968,53 @@ app.get('/api/courses/lessons/:id', telegramAuth, asyncHandler(async (req, res) 
   res.json({ success: true, category: publicCourseCategory(lesson.categoryId, { hasAccess: true }, 0), lesson: publicLesson(lesson, true) });
 }));
 
+async function syncCoursePayment(purchase) {
+  if (!hallaymPay.enabled() || !purchase.hallaymPaymentId || purchase.paymentStatus !== 'PENDING') return purchase;
+  const p = await hallaymPay.get(purchase.hallaymPaymentId);
+  if (!hallaymPay.identityMatches(p, { id: purchase.hallaymPaymentId, orderId: purchase.hallaymOrderId, amount: purchase.amount })) {
+    console.error('HallaymPay identity mismatch for purchase', String(purchase._id));
+    return purchase;
+  }
+  if (p.status === 'paid') {
+    const approved = await CoursePurchase.findOneAndUpdate(
+      { _id: purchase._id, paymentStatus: 'PENDING', hallaymPaymentId: p.id },
+      { $set: { paymentStatus: 'APPROVED', approvedAt: new Date(), rejectedAt: null } }, { new: true }
+    );
+    if (approved) {
+      await notifyCustomer(approved.userTelegramId, '✅ Kurs to‘lovi avtomatik tasdiqlandi. Darslarga kirishingiz mumkin.').catch(() => null);
+      return approved;
+    }
+  }
+  if (p.status === 'cancelled') {
+    return (await CoursePurchase.findOneAndUpdate(
+      { _id: purchase._id, paymentStatus: 'PENDING', hallaymPaymentId: p.id },
+      { $set: { paymentStatus: 'REJECTED', rejectedAt: new Date(), adminNote: 'HallaymPay: bekor qilingan' } }, { new: true }
+    )) || purchase;
+  }
+  return purchase;
+}
+let coursePayChecking = false;
+async function reconcileCoursePayments() {
+  if (coursePayChecking || !hallaymPay.enabled() || mongoose.connection.readyState !== 1) return;
+  coursePayChecking = true;
+  try {
+    const pending = await CoursePurchase.find({ paymentProvider: 'HALLAYMPAY', paymentStatus: 'PENDING', hallaymPaymentId: { $exists: true } }).limit(40);
+    for (const purchase of pending) {
+      try { await syncCoursePayment(purchase); } catch (e) { console.error('Course payment check:', e.message); }
+    }
+  } finally { coursePayChecking = false; }
+}
+setInterval(() => { reconcileCoursePayments().catch(e => console.error(e.message)); }, 20000).unref?.();
+
+app.get('/api/courses/purchases/:id/payment', telegramAuth, asyncHandler(async (req, res) => {
+  ensureObjectId(req.params.id, 'To‘lov ID');
+  const purchase = await CoursePurchase.findOne({ _id: req.params.id, userTelegramId: String(req.tgUser.id) });
+  if (!purchase) return res.status(404).json({ success: false, message: 'To‘lov topilmadi.' });
+  if (purchase.paymentProvider === 'HALLAYMPAY' && purchase.paymentStatus === 'PENDING') await syncCoursePayment(purchase);
+  const refreshed = await CoursePurchase.findById(purchase._id).populate('categoryId');
+  res.json({ success: true, purchase: publicPurchase(refreshed) });
+}));
+
 app.get('/api/courses/my/purchases', telegramAuth, asyncHandler(async (req, res) => {
   const purchases = await CoursePurchase.find({ userTelegramId: String(req.tgUser.id) }).populate('categoryId').sort({ createdAt: -1 }).limit(100);
   res.json({ success: true, purchases: purchases.map(publicPurchase) });
@@ -974,8 +1028,8 @@ app.post('/api/courses/purchase/:categoryId', telegramAuth, upload.single('scree
   if (already) return res.status(400).json({ success: false, message: 'Bu kurs sizga allaqachon ochilgan.' });
   const phone = String(req.body.phone || '').trim();
   if (!phone) return res.status(400).json({ success: false, message: 'Telefon raqam kiriting.' });
-  if (!req.file) return res.status(400).json({ success: false, message: 'To‘lov chek rasmini yuklang.' });
-  const uploaded = await saveUploadedImage(req.file, 'course-payments');
+  if (!hallaymPay.enabled() && !req.file) return res.status(400).json({ success: false, message: 'To‘lov chek rasmini yuklang.' });
+  const uploaded = req.file && !hallaymPay.enabled() ? await saveUploadedImage(req.file, 'course-payments') : { url: '', publicId: '' };
   const customer = await getOrCreateCustomer(req.tgUser, { phone, fullName: req.body.fullName });
   const pending = await CoursePurchase.findOne({ categoryId: category._id, userTelegramId: String(req.tgUser.id), paymentStatus: 'PENDING' }).sort({ createdAt: -1 });
   const payload = {
@@ -985,7 +1039,7 @@ app.post('/api/courses/purchase/:categoryId', telegramAuth, upload.single('scree
     userFullName: String(req.body.fullName || customer.fullName || userFullName(req.tgUser)).trim(),
     phone,
     amount: Number(category.price || 0),
-    paymentProvider: String(req.body.paymentProvider || '').trim(),
+    paymentProvider: hallaymPay.enabled() ? 'HALLAYMPAY' : String(req.body.paymentProvider || '').trim(),
     paymentScreenshotUrl: uploaded.url,
     paymentScreenshotPublicId: uploaded.publicId,
     paymentStatus: 'PENDING',
@@ -999,6 +1053,19 @@ app.post('/api/courses/purchase/:categoryId', telegramAuth, upload.single('scree
     purchase = await pending.save();
   } else {
     purchase = await CoursePurchase.create({ ...payload, requestNo: nextHumanNo('COURSE') });
+  }
+  if (hallaymPay.enabled()) {
+    const orderId = `COURSE-${purchase._id}`;
+    const gateway = await hallaymPay.create(orderId, purchase.amount);
+    purchase.hallaymPaymentId = gateway.id;
+    purchase.hallaymOrderId = orderId;
+    purchase.hallaymCheckoutUrl = hallaymPay.checkoutUrl(gateway.checkout_url);
+    purchase.hallaymAmount = Number(gateway.amount);
+    purchase.paymentProvider = 'HALLAYMPAY';
+    await purchase.save();
+    if (gateway.status === 'paid') await syncCoursePayment(purchase);
+    await notifyAdmin(`🎓 <b>Yangi HallaymPay kurs buyurtmasi</b>\n#${purchase.requestNo}\n📚 ${category.title}\n💰 ${formatMoney(purchase.amount)}\n⏳ Gateway tasdig‘i kutilmoqda.`).catch(() => null);
+    return res.status(201).json({ success: true, purchase: publicPurchase({ ...purchase.toObject(), categoryId: category }), message: 'HallaymPay sahifasida to‘lovni yakunlang.' });
   }
   await notifyAdmin(`🎓 <b>Yangi kurs to‘lovi</b>\n#${purchase.requestNo}\n📚 ${category.title}\n👤 ${purchase.userFullName} · ${purchase.phone}\n💳 ${paymentProviderTitle(purchase.paymentProvider)}\n💰 ${formatMoney(purchase.amount)}\n⏳ Admin tasdig‘i kutilmoqda.`, purchase.paymentScreenshotUrl);
   res.status(201).json({ success: true, purchase: publicPurchase({ ...purchase.toObject(), categoryId: category }), message: 'To‘lov so‘rovi yuborildi. Admin tasdiqlagach kurs ochiladi.' });
@@ -1144,6 +1211,7 @@ app.patch('/api/admin/course-purchases/:id', verifyAdminToken, asyncHandler(asyn
   if (!purchase) return res.status(404).json({ success: false, message: 'To‘lov so‘rovi topilmadi.' });
   const status = String(req.body.paymentStatus || purchase.paymentStatus);
   if (!['PENDING', 'APPROVED', 'REJECTED'].includes(status)) return res.status(400).json({ success: false, message: 'To‘lov statusi noto‘g‘ri.' });
+  if (purchase.paymentProvider === 'HALLAYMPAY' && status === 'APPROVED' && purchase.paymentStatus !== 'APPROVED') return res.status(409).json({ success: false, message: 'HallaymPay tasdig‘i talab qilinadi.' });
   purchase.paymentStatus = status;
   if (req.body.adminNote !== undefined) purchase.adminNote = String(req.body.adminNote || '').trim();
   if (status === 'APPROVED') { purchase.approvedAt = new Date(); purchase.rejectedAt = null; }
