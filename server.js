@@ -422,6 +422,7 @@ const coursePurchaseSchema = new mongoose.Schema({
   hallaymOrderId: { type: String, index: true },
   hallaymCheckoutUrl: String,
   hallaymAmount: Number,
+  hallaymGatewayStatus: { type: String, default: '' },
   paymentScreenshotUrl: { type: String, default: '' },
   paymentScreenshotPublicId: { type: String, default: '' },
   paymentStatus: { type: String, enum: ['PENDING', 'APPROVED', 'REJECTED'], default: 'PENDING', index: true },
@@ -922,7 +923,8 @@ function publicPurchase(p) {
     amount: p.amount,
     paymentProvider: p.paymentProvider,
     paymentScreenshotUrl: p.paymentScreenshotUrl,
-    checkoutUrl: p.paymentProvider === 'HALLAYMPAY' ? hallaymPay.checkoutUrl(p.hallaymCheckoutUrl) : '',
+    checkoutUrl: p.paymentProvider === 'HALLAYMPAY' && p.hallaymGatewayStatus === 'pending' ? hallaymPay.checkoutUrl(p.hallaymCheckoutUrl) : '',
+    gatewayStatus: p.hallaymGatewayStatus || '',
     gatewayAmount: p.hallaymAmount || null,
     paymentStatus: p.paymentStatus,
     adminNote: p.adminNote,
@@ -974,6 +976,9 @@ async function syncCoursePayment(purchase) {
   if (!hallaymPay.identityMatches(p, { id: purchase.hallaymPaymentId, orderId: purchase.hallaymOrderId, amount: purchase.amount })) {
     console.error('HallaymPay identity mismatch for purchase', String(purchase._id));
     return purchase;
+  }
+  if (p.status !== purchase.hallaymGatewayStatus) {
+    await CoursePurchase.updateOne({ _id: purchase._id, paymentStatus: 'PENDING' }, { $set: { hallaymGatewayStatus: p.status } });
   }
   if (p.status === 'paid') {
     const approved = await CoursePurchase.findOneAndUpdate(
@@ -1061,6 +1066,7 @@ app.post('/api/courses/purchase/:categoryId', telegramAuth, upload.single('scree
     purchase.hallaymOrderId = orderId;
     purchase.hallaymCheckoutUrl = hallaymPay.checkoutUrl(gateway.checkout_url);
     purchase.hallaymAmount = Number(gateway.amount);
+    purchase.hallaymGatewayStatus = gateway.status;
     purchase.paymentProvider = 'HALLAYMPAY';
     await purchase.save();
     if (gateway.status === 'paid') await syncCoursePayment(purchase);
