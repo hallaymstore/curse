@@ -148,7 +148,7 @@ function telegramAuth(req, res, next) {
   const initData = req.get('X-Telegram-Init-Data') || req.body?.initData || req.query?.initData || '';
   const validated = validateTelegramInitData(initData);
   if (validated.ok && validated.user?.id) { req.tgUser = validated.user; req.tgRaw = validated.raw || {}; return next(); }
-  if (REQUIRE_TELEGRAM_AUTH) return res.status(401).json({ success: false, message: validated.reason || 'Telegram auth xatosi.' });
+  if (REQUIRE_TELEGRAM_AUTH || hallaymPay.enabled()) return res.status(401).json({ success: false, message: validated.reason || 'Telegram auth xatosi.' });
   const demoId = req.get('X-Demo-User-Id') || req.body?.demoUserId || req.query?.demoUserId || 'demo-user';
   req.tgUser = { id: String(demoId), first_name: req.body?.fullName || 'Demo', last_name: '', username: 'demo' };
   req.tgRaw = { start_param: req.body?.startParam || req.query?.startParam || '' };
